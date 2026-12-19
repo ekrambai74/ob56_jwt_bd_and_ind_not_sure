@@ -101,7 +101,7 @@ REGIONS = {
     },
 }
 
-# ---------- Protobuf Helpers (মূল লজিক অপরিবর্তিত) ----------
+# ---------- Protobuf Helpers ----------
 def encode_varint(value):
     out = []
     while True:
@@ -134,7 +134,7 @@ def build_payload_from_dict(fields_dict):
             raise TypeError(f"Unsupported type for field {field_num}")
     return payload
 
-def decode_protobuf(data):
+def decode_protobuf(data, depth=0):
     pos = 0
     length = len(data)
     fields = {}
@@ -152,10 +152,8 @@ def decode_protobuf(data):
                 raise ValueError("Bad length")
             raw = data[pos:pos + size]
             pos += size
-            try:
-                value = decode_protobuf(raw)
-            except Exception:
-                value = raw
+            # শুধু raw bytes রাখি — যাতে nickname/JWT ভেঙে না যায়
+            value = raw
         elif wire_type == 5:
             if pos + 4 > length:
                 raise ValueError("Short 32")
@@ -246,6 +244,16 @@ def strip_major_login_prefix(body: bytes) -> bytes:
     except Exception: pass
     return body[64:]
 
+def _clean_nickname(raw: bytes) -> str:
+    if not raw:
+        return ""
+    try:
+        s = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        s = raw.decode("latin1", errors="ignore")
+    s = "".join(ch for ch in s if ch.isprintable() and ord(ch) >= 32).strip()
+    return s
+
 # ---------- OAuth ----------
 OAUTH_HEADERS = {
     "User-Agent": "GarenaMSDK/5.5.0P1(SM-G998B;Android 13;en-US;USA;)",
@@ -320,10 +328,11 @@ def major_login(open_id: str, access_token: str, region: str = "BD"):
                 if isinstance(token, bytes): token = token.decode('utf-8', errors='replace')
                 client_url = decoded.get(10)
                 if isinstance(client_url, bytes): client_url = client_url.decode('utf-8', errors='replace')
-                if client_url and not client_url.startswith(('http://', 'https://')): client_url = 'https://' + client_url
+                if client_url and not client_url.startswith(('http://', 'https://')):
+                    client_url = 'https://' + client_url
 
                 if token and client_url:
-                    return {"jwt": token, "client_url": client_url}, None
+                    return {"jwt": token, "client_url": client_url, "enc_payload": encrypted}, None
                 else:
                     last_error = "Missing JWT or client URL (Field 8/10)"
             else:
@@ -335,6 +344,60 @@ def major_login(open_id: str, access_token: str, region: str = "BD"):
         time.sleep(1)
 
     return None, f"MajorLogin failed after 3 attempts: {last_error}"
+
+# ---------- Nickname via GetLoginData ----------
+def get_nickname(jwt_token: str, client_url: str, enc_payload: bytes):
+    headers = {
+        "User-Agent": UNITY_USER_AGENT,
+        "Accept": "*/*",
+        "Accept-Encoding": "deflate, gzip",
+        "X-Ga-Sv": str(int(time.time())),
+        "Authorization": f"Bearer {jwt_token}",
+        "X-Ga": "v1 1",
+        "ReleaseVersion": OB_VERSION,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-Unity-Version": UNITY_VERSION,
+    }
+
+    # GetLoginData-তে MajorLogin-এর enc_payload অথবা ছোট {1:1} payload — দুটোই ট্রাই করি
+    payloads_to_try = []
+    if enc_payload:
+        payloads_to_try.append(enc_payload)
+    payloads_to_try.append(encrypt_message(build_payload_from_dict({1: 1})))
+
+    for p in payloads_to_try:
+        try:
+            r = session.post(
+                f"{client_url.rstrip('/')}/GetLoginData",
+                headers=headers, data=p, timeout=15, verify=False
+            )
+        except Exception as e:
+            print(f"[!] GetLoginData error: {e}")
+            continue
+
+        if r.status_code != 200:
+            print(f"[!] GetLoginData HTTP {r.status_code}")
+            continue
+
+        body = r.content
+        for off in (0, 64, 32, 48, 16, 8):
+            if off >= len(body):
+                continue
+            try:
+                d = decode_protobuf(body[off:])
+            except Exception:
+                continue
+
+            nick_raw = d.get(4)
+            if isinstance(nick_raw, bytes):
+                nick = _clean_nickname(nick_raw)
+                if nick and len(nick) <= 20:
+                    return nick
+            elif isinstance(nick_raw, str) and nick_raw.strip():
+                nick = _clean_nickname(nick_raw.encode("utf-8", errors="ignore"))
+                if nick and len(nick) <= 20:
+                    return nick
+    return None
 
 # ---------- JWT & Response ----------
 def decode_jwt(token: str) -> dict:
@@ -379,7 +442,15 @@ def full_login(uid: str, password: str, region: str = "BD"):
     open_id, access_token = creds
     ml, err = major_login(open_id, access_token, reg)
     if err: return None, err
-    return _build_response(open_id, access_token, ml["jwt"]), None
+
+    resp = _build_response(open_id, access_token, ml["jwt"])
+
+    # MajorLogin payload দ্বারাই GetLoginData কল করে nickname আনি
+    nick = get_nickname(ml["jwt"], ml["client_url"], ml.get("enc_payload", b""))
+    if nick:
+        resp["account_name"] = nick
+
+    return resp, None
 
 # ---------- Routes ----------
 @app.route('/token', methods=['GET'])
@@ -403,7 +474,14 @@ def route_access_jwt():
     if not open_id: return _jsonify({"status": "failed", "message": "Missing open_id"}, 400)
     ml, err = major_login(open_id, access_token, region)
     if err: return _jsonify({"status": "failed", "message": err}, 400)
-    return _jsonify(_build_response(open_id, access_token, ml["jwt"]))
+
+    resp = _build_response(open_id, access_token, ml["jwt"])
+
+    nick = get_nickname(ml["jwt"], ml["client_url"], ml.get("enc_payload", b""))
+    if nick:
+        resp["account_name"] = nick
+
+    return _jsonify(resp)
 
 @app.route('/version', methods=['GET'])
 def route_version():
