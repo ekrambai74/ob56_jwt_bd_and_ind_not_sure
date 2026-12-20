@@ -32,28 +32,162 @@ except ImportError:
 
 app = Flask(__name__)
 
-# ---------- HTTP Session ----------
 session = requests.Session()
-adapter = requests.adapters.HTTPAdapter(
-    pool_connections=100, pool_maxsize=100, max_retries=0, pool_block=False
-)
+adapter = requests.adapters.HTTPAdapter(pool_connections=100, pool_maxsize=100, max_retries=0, pool_block=False)
 session.mount('https://', adapter)
 session.mount('http://', adapter)
 
-# ---------- AES Keys ----------
 AES_KEY = b'4>!?DMF*4U+:T$.4'
 AES_IV  = b'tru1*eN!tIC.b}j~'
 
-# ---------- CONSTANTS ----------
 OB_VERSION = "OB56"
 UNITY_VERSION = "2018.4.12f1"
 UNITY_USER_AGENT = f"UnityPlayer/{UNITY_VERSION} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
 
-# BD blocks
-_OB56_102_BD = bytes.fromhex(
-    "4a521717585a5f0848530e170e58110d173a5d0508545c730914076a1507525b436b5a0162"
-)
-_OB56_108_BD = bytes.fromhex(
+# =====================================================================
+#  COMMON HELPERS
+# =====================================================================
+def encode_varint(value):
+    out = []
+    while True:
+        b = value & 0x7F
+        value >>= 7
+        if value: out.append(b | 0x80)
+        else: out.append(b); break
+    return bytes(out)
+
+def build_proto(fields_dict):
+    payload = b''
+    for key, value in sorted(fields_dict.items()):
+        fn = int(key)
+        if isinstance(value, bool):
+            payload += encode_varint((fn << 3) | 0) + encode_varint(1 if value else 0)
+        elif isinstance(value, int):
+            payload += encode_varint((fn << 3) | 0) + encode_varint(value)
+        elif isinstance(value, str):
+            d = value.encode('utf-8')
+            payload += encode_varint((fn << 3) | 2) + encode_varint(len(d)) + d
+        elif isinstance(value, bytes):
+            payload += encode_varint((fn << 3) | 2) + encode_varint(len(value)) + value
+        elif isinstance(value, dict):
+            sub = build_proto(value)
+            payload += encode_varint((fn << 3) | 2) + encode_varint(len(sub)) + sub
+    return payload
+
+def decode_protobuf(data, depth=0):
+    pos, length, fields = 0, len(data), {}
+    while pos < length:
+        key, pos = _DecodeVarint(data, pos)
+        if key == 0: raise ValueError("Invalid tag 0")
+        fn, wt = key >> 3, key & 7
+        if wt == 0:
+            value, pos = _DecodeVarint(data, pos)
+        elif wt == 2:
+            size, pos = _DecodeVarint32(data, pos)
+            if pos + size > length: raise ValueError("Bad length")
+            value = data[pos:pos + size]; pos += size
+        elif wt == 5:
+            if pos + 4 > length: raise ValueError("Short 32")
+            value = int.from_bytes(data[pos:pos+4], 'little'); pos += 4
+        elif wt == 1:
+            if pos + 8 > length: raise ValueError("Short 64")
+            value = int.from_bytes(data[pos:pos+8], 'little'); pos += 8
+        else:
+            raise ValueError(f"Unsupported wt {wt}")
+        if fn in fields:
+            if not isinstance(fields[fn], list): fields[fn] = [fields[fn]]
+            fields[fn].append(value)
+        else:
+            fields[fn] = value
+    return fields
+
+def aes_encrypt(data: bytes) -> bytes:
+    return AES.new(AES_KEY, AES.MODE_CBC, AES_IV).encrypt(pad(data, AES.block_size))
+
+def strip_prefix(body: bytes) -> bytes:
+    if len(body) <= 64: return body
+    try:
+        if 8 in decode_protobuf(body): return body
+    except Exception: pass
+    try:
+        if 8 in decode_protobuf(body[64:]): return body[64:]
+    except Exception: pass
+    return body[64:]
+
+def _clean_nick(raw: bytes) -> str:
+    if not raw: return ""
+    try: s = raw.decode("utf-8")
+    except UnicodeDecodeError: s = raw.decode("latin1", errors="ignore")
+    return "".join(c for c in s if c.isprintable() and ord(c) >= 32).strip()
+
+# =====================================================================
+#  OAUTH (common for both regions)
+# =====================================================================
+OAUTH_HEADERS = {
+    "User-Agent": "GarenaMSDK/5.5.0P1(SM-G998B;Android 13;en-US;USA;)",
+    "Content-Type": "application/x-www-form-urlencoded",
+    "Accept-Encoding": "gzip, deflate, br",
+    "Connection": "close"
+}
+OAUTH_TEMPLATE = {
+    "response_type": "token", "client_type": "2",
+    "client_secret": "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3",
+    "client_id": "100067"
+}
+
+def oauth_guest(uid, password):
+    payload = OAUTH_TEMPLATE.copy()
+    payload["uid"] = uid; payload["password"] = password
+    try:
+        r = session.post("https://100067.connect.garena.com/oauth/guest/token/grant",
+                         data=payload, headers=OAUTH_HEADERS, timeout=10)
+    except requests.RequestException as e:
+        return None, f"OAuth request error: {e}"
+    if r.status_code != 200:
+        return None, f"OAuth HTTP {r.status_code}: {r.text[:200]}"
+    try: j = r.json()
+    except ValueError: return None, "OAuth invalid JSON"
+    oid, tok = j.get("open_id"), j.get("access_token")
+    if not oid or not tok:
+        return None, f"OAuth missing fields: {list(j.keys())}"
+    return (oid, tok), None
+
+def decode_jwt(token):
+    if not token: return {}
+    if HAS_JWT:
+        try: return pyjwt.decode(token, options={"verify_signature": False})
+        except Exception: pass
+    try:
+        import base64, json as _json
+        parts = token.split('.')
+        if len(parts) >= 2:
+            padded = parts[1] + '=' * (-len(parts[1]) % 4)
+            return _json.loads(base64.urlsafe_b64decode(padded).decode('utf-8'))
+    except Exception: pass
+    return {}
+
+def build_response(open_id, access_token, jwt):
+    d = decode_jwt(jwt)
+    plat = d.get("external_type")
+    try: plat = int(plat) if plat is not None else None
+    except: pass
+    return {
+        "account_id": d.get("account_id"),
+        "account_name": d.get("nickname"),
+        "open_id": open_id,
+        "access_token": access_token,
+        "platform": plat,
+        "region": d.get("lock_region"),
+        "status": "success",
+        "token": jwt,
+    }
+
+# =====================================================================
+#  BD — ALADA FUNCTIONS (হুবহু আগের সফল লজিক)
+# =====================================================================
+BD_LOGIN_URL = "https://loginbp.ppmainecoonghj.com"
+BD_OB102 = bytes.fromhex("4a521717585a5f0848530e170e58110d173a5d0508545c730914076a1507525b436b5a0162")
+BD_OB108 = bytes.fromhex(
     "474752450101010074020000a1c032da9739fca9d42675b36ae2d8bb1eb62363db9e9aacf5e31b69bba429f196af2a8d"
     "07fc613241718f7b614109fa3ad737f74ed07d8102719606abe4a08b9535b4edebc820f32a71b5ec6c13691b95ff26dc"
     "3fc04c7b56961743ba398580cc82fe653005f417a05814f4d9a724a4b0c88954c141c765de7ee4833cf72db56cb65b04"
@@ -70,13 +204,124 @@ _OB56_108_BD = bytes.fromhex(
     "5671aefae8e902c041dea04bdbf71523a85bbbb3798e162133017d4751665cd1f6f3959dd5d48d7873541b8c0ade5731"
     "e94b8177f6b089"
 )
-FIELD_94_BD = "KqsHT3Yeqo3RLRl8efNiL3aL/1SHwlSrtK0DwNAqdkNBQz70TeVy+icaIwuR3UK4b65Uf3IG5xBFEv0uu+jQZI+rOYCmNCsXjJT4QcZaYgoaaUGG"
 
-# IND blocks (from new generator)
-_OB56_102_IND = bytes.fromhex(
-    "4a521717585a5f0848530e170e58110d173a5d0508545c730914076a1507525b436b5a0162"
-)
-_OB56_108_IND = bytes.fromhex(
+def build_bd_payload(open_id, access_token):
+    """BD MajorLogin/GetLoginData payload — হুবহু আগের সফল লজিক"""
+    fields = {
+        3: str(datetime.now())[:-7],
+        4: "free fire", 5: 2, 7: "1.135.4",
+        8: "Android OS 14 / API-34 (UP1A.231005.007/E135FXXSEEZE2)",
+        9: "Handheld", 10: "airtel", 11: "CarrierDataNetwork",
+        12: 1672, 13: 750, 14: "338",
+        15: "ARMv7 VFPv3 NEON | 2002 | 8", 16: 3702,
+        17: "Mali-G52",
+        18: "OpenGL ES 3.2 v1.r38p1-01bet0-mbs2v41_0.6d20ec041e51b2f2d25dfc265586ebe8",
+        19: f"Google|{uuid.uuid4()}",
+        20: "103.145.112.210", 21: "en",
+        22: str(open_id), 23: "4", 24: "Handheld",
+        25: "samsung SM-E135F", 26: "BD",
+        29: str(access_token), 30: 1,
+        41: "airtel", 42: "Cellular",
+        57: "7428b253defc164018c604a1ebbfebdf",
+        60: 52037, 61: 5355, 62: 3723, 63: 3, 64: 5483,
+        65: 52037, 66: 5483, 67: 52037, 73: 1,
+        74: "/data/app/com.dts.freefireth-luEmAzOfnaLrcevaINXDzw==/lib/arm64",
+        76: 1,
+        77: "2005116b63d621a3d42d55a46afff998|/data/app/com.dts.freefireth-luEmAzOfnaLrcevaINXDzw==/base.apk",
+        78: 3, 79: 2, 81: "64", 83: "2019121489",
+        86: "OpenGLES2", 87: 8191, 88: 4,
+        90: "Khulna", 91: "D", 92: 9000, 93: "android",
+        94: "KqsHT3Yeqo3RLRl8efNiL3aL/1SHwlSrtK0DwNAqdkNBQz70TeVy+icaIwuR3UK4b65Uf3IG5xBFEv0uu+jQZI+rOYCmNCsXjJT4QcZaYgoaaUGG",
+        95: 111107,
+        96: '{"cur_rate":null,"support_etc2":false}',
+        97: 1, 98: 1, 99: "4", 100: "4",
+        102: BD_OB102, 103: 1, 104: 53792,
+        106: "https://dl-bs.ggpolarbear.com/live/ABHotUpdates/|https://core-bs.ggpolarbear.com/live/ABHotUpdates/|6a424c8e961f5b2ca2bb70259b5a2685",
+        107: "1.d730388340c30660",
+        108: BD_OB108,
+    }
+    return aes_encrypt(build_proto(fields))
+
+def major_login_bd(open_id, access_token):
+    encrypted = build_bd_payload(open_id, access_token)
+    headers = {
+        "User-Agent": UNITY_USER_AGENT, "Accept": "*/*",
+        "Accept-Encoding": "deflate, gzip",
+        "X-Ga-Sv": str(int(time.time())),
+        "Authorization": "Bearer", "X-Ga": "v1 1",
+        "ReleaseVersion": OB_VERSION,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-Unity-Version": UNITY_VERSION,
+    }
+    last = ""
+    for attempt in range(3):
+        try:
+            r = session.post(BD_LOGIN_URL + "/MajorLogin", data=encrypted, headers=headers, verify=False, timeout=15)
+            if r.status_code == 200:
+                dec = decode_protobuf(strip_prefix(r.content))
+                tok = dec.get(8); srv = dec.get(10)
+                if isinstance(tok, bytes): tok = tok.decode("utf-8", errors="replace")
+                if isinstance(srv, bytes): srv = srv.decode("utf-8", errors="replace")
+                if srv and not srv.startswith(("http://", "https://")): srv = "https://" + srv
+                if tok and srv:
+                    return {"jwt": tok, "client_url": srv, "enc_payload": encrypted}, None
+                last = "Missing JWT/client_url (8/10)"
+            else:
+                last = f"HTTP {r.status_code}: {r.content[:150]!r}"
+        except requests.RequestException as e:
+            last = f"Request error: {e}"
+        print(f"[BD MajorLogin] attempt {attempt+1} failed: {last}")
+        time.sleep(1)
+    return None, f"BD MajorLogin failed after 3 attempts: {last}"
+
+def get_nickname_bd(jwt_token, client_url, enc_payload):
+    headers = {
+        "User-Agent": UNITY_USER_AGENT, "Accept": "*/*",
+        "Accept-Encoding": "deflate, gzip",
+        "X-Ga-Sv": str(int(time.time())),
+        "Authorization": f"Bearer {jwt_token}", "X-Ga": "v1 1",
+        "ReleaseVersion": OB_VERSION,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-Unity-Version": UNITY_VERSION,
+    }
+    for p in (enc_payload, aes_encrypt(build_proto({1: 1}))):
+        try:
+            r = session.post(f"{client_url.rstrip('/')}/GetLoginData", headers=headers, data=p, timeout=15, verify=False)
+        except Exception as e:
+            print(f"[BD GetLoginData] err: {e}"); continue
+        if r.status_code != 200:
+            print(f"[BD GetLoginData] HTTP {r.status_code}"); continue
+        body = r.content
+        for off in (0, 64, 32, 48, 16, 8):
+            if off >= len(body): continue
+            try: d = decode_protobuf(body[off:])
+            except: continue
+            n = d.get(4)
+            if isinstance(n, bytes):
+                nick = _clean_nick(n)
+                if nick and len(nick) <= 20: return nick
+            elif isinstance(n, str) and n.strip():
+                nick = _clean_nick(n.encode("utf-8", errors="ignore"))
+                if nick and len(nick) <= 20: return nick
+    return None
+
+def full_login_bd(uid, password):
+    creds, err = oauth_guest(uid, password)
+    if err: return None, err
+    oid, tok = creds
+    ml, err = major_login_bd(oid, tok)
+    if err: return None, err
+    resp = build_response(oid, tok, ml["jwt"])
+    nick = get_nickname_bd(ml["jwt"], ml["client_url"], ml.get("enc_payload", b""))
+    if nick: resp["account_name"] = nick
+    return resp, None
+
+# =====================================================================
+#  IND — ALADA FUNCTIONS (নতুন জেনারেটরের সফল লজিক)
+# =====================================================================
+IND_LOGIN_URL = "https://loginbp.ppmainecoonghj.com"
+IND_OB102 = bytes.fromhex("4a521717585a5f0848530e170e58110d173a5d0508545c730914076a1507525b436b5a0162")
+IND_OB108 = bytes.fromhex(
     "474752450101010071020000b71a36d81e6c85948ec6d11e28c3c95d2cc7b43d33face8e41"
     "6473efe9adb8801e96e4c9a4f6bb2ade2e535afca479cad8d5eb3847b4bbf6b43dde8389"
     "00f3e34874c12603ffbe82b5c8a542aad4900986c4a9c87c8d5beeedacc3ff8ec5a8ea69"
@@ -97,491 +342,134 @@ _OB56_108_IND = bytes.fromhex(
     "a07d3f534583cb4b69dfe30d025ece5bf8afb4797628513800098aff10a4a382ae521c38"
     "84149ae45e1d0b977a7b2676ce31eb627033a8a64fd9469e1b6ccadbd9"
 )
-FIELD_94_IND = "KqsHT5MBY79p5BkHU7gXnLO87Dnz2DCdyFER7oFJSwOmfsO3zITK/+eGJM47v9GpPcyWg/jWyaRFNaZEYntv66Fc2Z3HCaCUDjfSIjgpB1XCUrdC"
+IND_F94 = "KqsHT5MBY79p5BkHU7gXnLO87Dnz2DCdyFER7oFJSwOmfsO3zITK/+eGJM47v9GpPcyWg/jWyaRFNaZEYntv66Fc2Z3HCaCUDjfSIjgpB1XCUrdC"
 
-# ---------- REGION CONFIG ----------
-REGIONS = {
-    "BD": {
-        "login_url": "https://loginbp.ppmainecoonghj.com",
-        "client_version": "1.135.4",
-        "client_version_code": "2019121489",
-        "region_code": "BD",
-        "carrier": "airtel",
-        "city": "Khulna",
-        "state": "D",
-        "ip": "103.145.112.210",
-        "lib_path": "/data/app/com.dts.freefireth-luEmAzOfnaLrcevaINXDzw==/lib/arm64",
-        "apk_path": "2005116b63d621a3d42d55a46afff998|/data/app/com.dts.freefireth-luEmAzOfnaLrcevaINXDzw==/base.apk",
-        "hot_update": "https://dl-bs.ggpolarbear.com/live/ABHotUpdates/|https://core-bs.ggpolarbear.com/live/ABHotUpdates/|6a424c8e961f5b2ca2bb70259b5a2685",
-        "sign": "1.d730388340c30660",
-        "field_102": _OB56_102_BD,
-        "field_108": _OB56_108_BD,
-        "field_94": FIELD_94_BD,
-        "device": "samsung SM-E135F",
-        "android_full": "Android OS 14 / API-34 (UP1A.231005.007/E135FXXSEEZE2)",
-        "cpu": "ARMv7 VFPv3 NEON | 2002 | 8",
-        "ram": 3702,
-        "gpu": "Mali-G52",
-        "gpu_full": "OpenGL ES 3.2 v1.r38p1-01bet0-mbs2v41_0.6d20ec041e51b2f2d25dfc265586ebe8",
-        "screen_w": 1672, "screen_h": 750, "dpi": "338",
-        "f60": 52037, "f61": 5355, "f62": 3723, "f64": 5483,
-        "f95": 111107, "f104": 53792,
-        "f96": '{"cur_rate":null,"support_etc2":false}',
-        "f92": 9000,
-        "lang": "en",
-        "platform": 2,
-        "net": "CarrierDataNetwork",
-        "net2": "Cellular",
-    },
-    "IND": {
-        "login_url": "https://loginbp.ppmainecoonghj.com",
-        "client_version": "1.135.3",
-        "client_version_code": "2019121492",
-        "region_code": "IND",
-        "carrier": "45412",
-        "city": "Coimbatore",
-        "state": "TN",
-        "ip": "27.56.12.45",
-        "lib_path": "/data/app/~~-mErar03--5K0DUxMgnYfg==/com.garena.game.ffi-sfX3lzLuop7lL8lN15uj4Q==/lib/arm64",
-        "apk_path": "c36f629f511d029e451d306176defc22|/data/app/~~-mErar03--5K0DUxMgnYfg==/com.garena.game.ffi-sfX3lzLuop7lL8lN15uj4Q==/base.apk",
-        "hot_update": "https://dl.cdn.freefiremobile.com/live/ABHotUpdates/|https://dl-core.cdn.freefiremobile.com/live/ABHotUpdates/|6a424c8e961f5b2ca2bb70259b5a2685",
-        "sign": "1.4ef81b4991eb0446",
-        "field_102": _OB56_102_IND,
-        "field_108": _OB56_108_IND,
-        "field_94": FIELD_94_IND,
-        "device": "Nokia Nokia G10",
-        "android_full": "Android OS 13 / API-33 (TP1A.220624.014/00WW_3_39R)",
-        "cpu": "ARM64 FP ASIMD AES | 2352 | 8",
-        "ram": 5460,
-        "gpu": "Mali-G610",
-        "gpu_full": "OpenGL ES 3.2 v1.g18p0-01eac0.b33b817028390e264da1d545106aea44",
-        "screen_w": 1280, "screen_h": 720, "dpi": "360",
-        "f60": 28294, "f61": 25314, "f62": 2268, "f64": 25442,
-        "f95": 2000000, "f104": 33603,
-        "f96": '{"cur_rate":[30,45,60],"support_etc2":false}',
-        "f92": 3394,
-        "lang": "hi",
-        "platform": 1,
-        "net": "WIFI",
-        "net2": "WIFI",
-    },
-}
-
-# ---------- Protobuf Helpers ----------
-def encode_varint(value):
-    out = []
-    while True:
-        b = value & 0x7F
-        value >>= 7
-        if value:
-            out.append(b | 0x80)
-        else:
-            out.append(b)
-            break
-    return bytes(out)
-
-def build_payload_from_dict(fields_dict):
-    payload = b''
-    for key, value in sorted(fields_dict.items()):
-        field_num = int(key)
-        if isinstance(value, bool):
-            payload += encode_varint((field_num << 3) | 0) + encode_varint(1 if value else 0)
-        elif isinstance(value, int):
-            payload += encode_varint((field_num << 3) | 0) + encode_varint(value)
-        elif isinstance(value, str):
-            data = value.encode('utf-8')
-            payload += encode_varint((field_num << 3) | 2) + encode_varint(len(data)) + data
-        elif isinstance(value, bytes):
-            payload += encode_varint((field_num << 3) | 2) + encode_varint(len(value)) + value
-        elif isinstance(value, dict):
-            sub = build_payload_from_dict(value)
-            payload += encode_varint((field_num << 3) | 2) + encode_varint(len(sub)) + sub
-        else:
-            raise TypeError(f"Unsupported type for field {field_num}")
-    return payload
-
-def decode_protobuf(data, depth=0):
-    pos = 0
-    length = len(data)
-    fields = {}
-    while pos < length:
-        key, pos = _DecodeVarint(data, pos)
-        if key == 0:
-            raise ValueError("Invalid tag 0")
-        field_number = key >> 3
-        wire_type = key & 7
-        if wire_type == 0:
-            value, pos = _DecodeVarint(data, pos)
-        elif wire_type == 2:
-            size, pos = _DecodeVarint32(data, pos)
-            if pos + size > length:
-                raise ValueError("Bad length")
-            raw = data[pos:pos + size]
-            pos += size
-            value = raw
-        elif wire_type == 5:
-            if pos + 4 > length:
-                raise ValueError("Short 32")
-            value = int.from_bytes(data[pos:pos + 4], 'little')
-            pos += 4
-        elif wire_type == 1:
-            if pos + 8 > length:
-                raise ValueError("Short 64")
-            value = int.from_bytes(data[pos:pos + 8], 'little')
-            pos += 8
-        else:
-            raise ValueError(f"Unsupported wire type {wire_type}")
-        if field_number in fields:
-            if not isinstance(fields[field_number], list):
-                fields[field_number] = [fields[field_number]]
-            fields[field_number].append(value)
-        else:
-            fields[field_number] = value
-    return fields
-
-def build_major_login_payload(open_id, access_token, region="BD"):
-    reg = (region or "BD").upper()
-    cfg = REGIONS.get(reg, REGIONS["BD"])
-    is_ind = reg in ("IND", "IN")
-
+def build_ind_payload(open_id, access_token):
+    """IND MajorLogin/GetLoginData payload — নতুন জেনারেটরের সফল লজিক
+       platform=4 (যেটা ind.py-তে ২০০ এনেছিল)"""
     fields = {
         3: datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-        4: "free fire",
-        5: cfg["platform"],
-        7: cfg["client_version"],
-        8: cfg["android_full"],
-        9: "Handheld",
-        10: cfg["carrier"],
-        11: cfg["net"],
-        12: cfg["screen_w"],
-        13: cfg["screen_h"],
-        14: cfg["dpi"],
-        15: cfg["cpu"],
-        16: cfg["ram"],
-        17: cfg["gpu"],
-        18: cfg["gpu_full"],
+        4: "free fire", 5: 1, 7: "1.135.3",
+        8: "Android OS 13 / API-33 (TP1A.220624.014/00WW_3_39R)",
+        9: "Handheld", 10: "45412", 11: "WIFI",
+        12: 1280, 13: 720, 14: "360",
+        15: "ARM64 FP ASIMD AES | 2352 | 8", 16: 5460,
+        17: "Mali-G610",
+        18: "OpenGL ES 3.2 v1.g18p0-01eac0.b33b817028390e264da1d545106aea44",
         19: f"Google|{uuid.uuid4()}",
-        20: cfg["ip"],
-        21: cfg["lang"],
-        22: str(open_id),
-        23: "4",
-        24: "Handheld",
-        25: cfg["device"],
-        26: cfg["region_code"],
-        29: str(access_token),
-        30: 1,
-        41: cfg["carrier"],
-        42: cfg["net2"],
-        57: "7428b253defc164018c604a1ebbfebdf",
-        60: cfg["f60"], 61: cfg["f61"], 62: cfg["f62"],
-        64: cfg["f64"], 65: cfg["f60"], 66: cfg["f64"], 67: cfg["f60"],
-        70: cfg["platform"],
-        73: 1,
-        74: cfg["lib_path"],
-        76: 3 if is_ind else 1,
-        77: cfg["apk_path"],
-        78: 3, 79: 2, 81: "64",
-        83: cfg["client_version_code"],
-        85: 3, 86: "OpenGLES2", 87: 8191, 88: 4,
-        90: cfg["city"], 91: cfg["state"],
-        92: cfg["f92"], 93: "android",
-        94: cfg["field_94"],
-        95: cfg["f95"],
-        96: cfg["f96"],
-        97: 1, 98: 1,
-        99: str(cfg["platform"]),
-        100: str(cfg["platform"]),
-        102: b"" if is_ind else cfg["field_102"],
-        103: 1,
-        104: cfg["f104"],
-        105: 1,
-        106: cfg["hot_update"],
-        107: cfg["sign"],
-        108: cfg["field_108"],
-    }
-    return build_payload_from_dict(fields)
-
-def build_get_login_data_payload(open_id, access_token, region="BD"):
-    """GetLoginData variant — field 99="0", 103=1"""
-    reg = (region or "BD").upper()
-    cfg = REGIONS.get(reg, REGIONS["BD"])
-    is_ind = reg in ("IND", "IN")
-    fields = {
-        3: datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-        4: "free fire",
-        5: cfg["platform"],
-        7: cfg["client_version"],
-        8: cfg["android_full"],
-        9: "Handheld",
-        10: cfg["carrier"],
-        11: cfg["net"],
-        12: cfg["screen_w"], 13: cfg["screen_h"], 14: cfg["dpi"],
-        15: cfg["cpu"], 16: cfg["ram"], 17: cfg["gpu"], 18: cfg["gpu_full"],
-        19: f"Google|{uuid.uuid4()}",
-        20: cfg["ip"], 21: cfg["lang"],
+        20: "27.56.12.45", 21: "hi",
         22: str(open_id), 23: "4", 24: "Handheld",
-        25: cfg["device"], 26: cfg["region_code"],
+        25: "Nokia Nokia G10", 26: "IND",
         29: str(access_token), 30: 1,
-        41: cfg["carrier"], 42: cfg["net2"],
+        41: "45412", 42: "WIFI",
         57: "7428b253defc164018c604a1ebbfebdf",
-        60: cfg["f60"], 61: cfg["f61"], 62: cfg["f62"],
-        64: cfg["f64"], 65: cfg["f60"], 66: cfg["f64"], 67: cfg["f60"],
-        70: cfg["platform"], 73: 1, 74: cfg["lib_path"],
-        76: 3 if is_ind else 1, 77: cfg["apk_path"],
-        78: 3, 79: 2, 81: "64", 83: cfg["client_version_code"],
+        60: 28294, 61: 25314, 62: 2268, 64: 25442,
+        65: 28294, 66: 25442, 67: 28294, 70: 4, 73: 1,
+        74: "/data/app/~~-mErar03--5K0DUxMgnYfg==/com.garena.game.ffi-sfX3lzLuop7lL8lN15uj4Q==/lib/arm64",
+        76: 3,
+        77: "c36f629f511d029e451d306176defc22|/data/app/~~-mErar03--5K0DUxMgnYfg==/com.garena.game.ffi-sfX3lzLuop7lL8lN15uj4Q==/base.apk",
+        78: 3, 79: 2, 81: "64", 83: "2019121492",
         85: 3, 86: "OpenGLES2", 87: 8191, 88: 4,
-        90: cfg["city"], 91: cfg["state"],
-        92: cfg["f92"], 93: "android",
-        94: cfg["field_94"], 95: cfg["f95"], 96: cfg["f96"],
-        97: 1, 98: 1,
-        99: "0",
-        100: str(cfg["platform"]),
-        102: b"" if is_ind else cfg["field_102"],
-        103: 1, 104: cfg["f104"], 105: 1,
-        106: cfg["hot_update"], 107: cfg["sign"], 108: cfg["field_108"],
+        90: "Coimbatore", 91: "TN", 92: 3394, 93: "android",
+        94: IND_F94, 95: 2000000,
+        96: '{"cur_rate":[30,45,60],"support_etc2":false}',
+        97: 1, 98: 1, 99: "4", 100: "4",
+        102: b"", 103: 1, 104: 33603, 105: 1,
+        106: "https://dl.cdn.freefiremobile.com/live/ABHotUpdates/|https://dl-core.cdn.freefiremobile.com/live/ABHotUpdates/|6a424c8e961f5b2ca2bb70259b5a2685",
+        107: "1.4ef81b4991eb0446",
+        108: IND_OB108,
     }
-    return build_payload_from_dict(fields)
+    return aes_encrypt(build_proto(fields))
 
-def encrypt_message(plaintext: bytes) -> bytes:
-    cipher = AES.new(AES_KEY, AES.MODE_CBC, AES_IV)
-    return cipher.encrypt(pad(plaintext, AES.block_size))
-
-def strip_major_login_prefix(body: bytes) -> bytes:
-    if len(body) <= 64:
-        return body
-    try:
-        if 8 in decode_protobuf(body):
-            return body
-    except Exception:
-        pass
-    try:
-        if 8 in decode_protobuf(body[64:]):
-            return body[64:]
-    except Exception:
-        pass
-    return body[64:]
-
-def _clean_nickname(raw: bytes) -> str:
-    if not raw:
-        return ""
-    try:
-        s = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        s = raw.decode("latin1", errors="ignore")
-    return "".join(ch for ch in s if ch.isprintable() and ord(ch) >= 32).strip()
-
-# ---------- OAuth ----------
-OAUTH_HEADERS = {
-    "User-Agent": "GarenaMSDK/5.5.0P1(SM-G998B;Android 13;en-US;USA;)",
-    "Content-Type": "application/x-www-form-urlencoded",
-    "Accept-Encoding": "gzip, deflate, br",
-    "Connection": "close"
-}
-OAUTH_PAYLOAD_TEMPLATE = {
-    "response_type": "token",
-    "client_type": "2",
-    "client_secret": "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3",
-    "client_id": "100067"
-}
-
-def oauth_guest(uid: str, password: str):
-    payload = OAUTH_PAYLOAD_TEMPLATE.copy()
-    payload["uid"] = uid
-    payload["password"] = password
-    try:
-        r = session.post(
-            "https://100067.connect.garena.com/oauth/guest/token/grant",
-            data=payload, headers=OAUTH_HEADERS, timeout=10
-        )
-    except requests.RequestException as e:
-        return None, f"OAuth request error: {e}"
-
-    if r.status_code != 200:
-        return None, f"OAuth HTTP {r.status_code}: {r.text[:200]}"
-    try:
-        j = r.json()
-    except ValueError:
-        return None, "OAuth invalid JSON"
-
-    open_id = j.get("open_id")
-    access_token = j.get("access_token")
-    if not open_id or not access_token:
-        return None, f"OAuth missing fields: keys={list(j.keys())}"
-    return (open_id, access_token), None
-
-# ---------- MajorLogin ----------
-def major_login(open_id: str, access_token: str, region: str = "BD"):
-    if not access_token or not access_token.strip():
-        return None, "Missing access_token for MajorLogin"
-
-    reg = (region or "BD").upper()
-    cfg = REGIONS.get(reg, REGIONS["BD"])
-    plain = build_major_login_payload(open_id, access_token, reg)
-    encrypted = encrypt_message(plain)
-
+def major_login_ind(open_id, access_token):
+    encrypted = build_ind_payload(open_id, access_token)
     headers = {
-        "User-Agent": UNITY_USER_AGENT,
-        "Accept": "*/*",
+        "User-Agent": UNITY_USER_AGENT, "Accept": "*/*",
         "Accept-Encoding": "deflate, gzip",
         "X-Ga-Sv": str(int(time.time())),
-        "Authorization": "Bearer",
-        "X-Ga": "v1 1",
+        "Authorization": "Bearer", "X-Ga": "v1 1",
         "ReleaseVersion": OB_VERSION,
         "Content-Type": "application/x-www-form-urlencoded",
         "X-Unity-Version": UNITY_VERSION,
     }
-
-    url = cfg["login_url"].rstrip('/') + "/MajorLogin"
-    last_error = ""
-
+    last = ""
     for attempt in range(3):
         try:
-            r = session.post(url, data=encrypted, headers=headers, verify=False, timeout=15)
+            r = session.post(IND_LOGIN_URL + "/MajorLogin", data=encrypted, headers=headers, verify=False, timeout=15)
             if r.status_code == 200:
-                body = strip_major_login_prefix(r.content)
-                decoded = decode_protobuf(body)
-
-                token = decoded.get(8)
-                if isinstance(token, bytes):
-                    token = token.decode('utf-8', errors='replace')
-                client_url = decoded.get(10)
-                if isinstance(client_url, bytes):
-                    client_url = client_url.decode('utf-8', errors='replace')
-                if client_url and not client_url.startswith(('http://', 'https://')):
-                    client_url = 'https://' + client_url
-
-                # IND server_url fix (নতুন ফাইল অনুযায়ী)
-                if reg in ("IND", "IN") and client_url:
-                    if ("client.ind.freefiremobile.com" in client_url
-                            or "ppmainecoonghj.com" in client_url):
-                        client_url = "https://clientbp.freefireind.in"
-
-                if token and client_url:
-                    return {"jwt": token, "client_url": client_url, "enc_payload": encrypted}, None
-                else:
-                    last_error = "Missing JWT or client URL (Field 8/10)"
+                dec = decode_protobuf(strip_prefix(r.content))
+                tok = dec.get(8); srv = dec.get(10)
+                if isinstance(tok, bytes): tok = tok.decode("utf-8", errors="replace")
+                if isinstance(srv, bytes): srv = srv.decode("utf-8", errors="replace")
+                if srv and not srv.startswith(("http://", "https://")): srv = "https://" + srv
+                # IND server_url fix
+                if srv and ("client.ind.freefiremobile.com" in srv or "ppmainecoonghj.com" in srv):
+                    srv = "https://clientbp.freefireind.in"
+                if tok and srv:
+                    return {"jwt": tok, "client_url": srv, "enc_payload": encrypted}, None
+                last = "Missing JWT/client_url (8/10)"
             else:
-                last_error = f"HTTP {r.status_code}: {r.content[:150]!r}"
+                last = f"HTTP {r.status_code}: {r.content[:150]!r}"
         except requests.RequestException as e:
-            last_error = f"Request error: {e}"
-
-        print(f"[!] MajorLogin Attempt {attempt+1} failed: {last_error}")
+            last = f"Request error: {e}"
+        print(f"[IND MajorLogin] attempt {attempt+1} failed: {last}")
         time.sleep(1)
+    return None, f"IND MajorLogin failed after 3 attempts: {last}"
 
-    return None, f"MajorLogin failed after 3 attempts: {last_error}"
-
-# ---------- Nickname via GetLoginData ----------
-def get_nickname(jwt_token: str, client_url: str, enc_payload: bytes, region: str = "BD"):
+def get_nickname_ind(jwt_token, client_url, enc_payload):
     headers = {
-        "User-Agent": UNITY_USER_AGENT,
-        "Accept": "*/*",
+        "User-Agent": UNITY_USER_AGENT, "Accept": "*/*",
         "Accept-Encoding": "deflate, gzip",
         "X-Ga-Sv": str(int(time.time())),
-        "Authorization": f"Bearer {jwt_token}",
-        "X-Ga": "v1 1",
+        "Authorization": f"Bearer {jwt_token}", "X-Ga": "v1 1",
         "ReleaseVersion": OB_VERSION,
         "Content-Type": "application/x-www-form-urlencoded",
         "X-Unity-Version": UNITY_VERSION,
     }
-
-    payloads_to_try = []
-    if enc_payload:
-        payloads_to_try.append(enc_payload)
-    # GetLoginData variant (99="0")
-    ld_fields = build_get_login_data_payload("", "", region)
-    payloads_to_try.append(encrypt_message(ld_fields))
-
-    for p in payloads_to_try:
+    for p in (enc_payload, aes_encrypt(build_proto({1: 1}))):
         try:
-            r = session.post(
-                f"{client_url.rstrip('/')}/GetLoginData",
-                headers=headers, data=p, timeout=15, verify=False
-            )
+            r = session.post(f"{client_url.rstrip('/')}/GetLoginData", headers=headers, data=p, timeout=15, verify=False)
         except Exception as e:
-            print(f"[!] GetLoginData error: {e}")
-            continue
-
+            print(f"[IND GetLoginData] err: {e}"); continue
         if r.status_code != 200:
-            print(f"[!] GetLoginData HTTP {r.status_code}")
-            continue
-
+            print(f"[IND GetLoginData] HTTP {r.status_code}"); continue
         body = r.content
         for off in (0, 64, 32, 48, 16, 8):
-            if off >= len(body):
-                continue
-            try:
-                d = decode_protobuf(body[off:])
-            except Exception:
-                continue
-
-            nick_raw = d.get(4)
-            if isinstance(nick_raw, bytes):
-                nick = _clean_nickname(nick_raw)
-                if nick and len(nick) <= 20:
-                    return nick
-            elif isinstance(nick_raw, str) and nick_raw.strip():
-                nick = _clean_nickname(nick_raw.encode("utf-8", errors="ignore"))
-                if nick and len(nick) <= 20:
-                    return nick
+            if off >= len(body): continue
+            try: d = decode_protobuf(body[off:])
+            except: continue
+            n = d.get(4)
+            if isinstance(n, bytes):
+                nick = _clean_nick(n)
+                if nick and len(nick) <= 20: return nick
+            elif isinstance(n, str) and n.strip():
+                nick = _clean_nick(n.encode("utf-8", errors="ignore"))
+                if nick and len(nick) <= 20: return nick
     return None
 
-# ---------- JWT & Response ----------
-def decode_jwt(token: str) -> dict:
-    if not token:
-        return {}
-    if HAS_JWT:
-        try:
-            return pyjwt.decode(token, options={"verify_signature": False})
-        except Exception:
-            pass
-    try:
-        import base64, json as _json
-        parts = token.split('.')
-        if len(parts) >= 2:
-            padded = parts[1] + '=' * (-len(parts[1]) % 4)
-            return _json.loads(base64.urlsafe_b64decode(padded).decode('utf-8'))
-    except Exception:
-        pass
-    return {}
-
-def _build_response(open_id, access_token, jwt_token):
-    decoded = decode_jwt(jwt_token)
-    platform_raw = decoded.get("external_type")
-    try:
-        platform = int(platform_raw) if platform_raw is not None else None
-    except (TypeError, ValueError):
-        platform = platform_raw
-
-    return {
-        "account_id": decoded.get("account_id"),
-        "account_name": decoded.get("nickname"),
-        "open_id": open_id,
-        "access_token": access_token,
-        "platform": platform,
-        "region": decoded.get("lock_region"),
-        "status": "success",
-        "token": jwt_token,
-    }
-
-def full_login(uid: str, password: str, region: str = "BD"):
-    reg = (region or "BD").upper()
+def full_login_ind(uid, password):
     creds, err = oauth_guest(uid, password)
-    if err:
-        return None, err
-    open_id, access_token = creds
-    ml, err = major_login(open_id, access_token, reg)
-    if err:
-        return None, err
-
-    resp = _build_response(open_id, access_token, ml["jwt"])
-
-    nick = get_nickname(ml["jwt"], ml["client_url"], ml.get("enc_payload", b""), reg)
-    if nick:
-        resp["account_name"] = nick
-
+    if err: return None, err
+    oid, tok = creds
+    ml, err = major_login_ind(oid, tok)
+    if err: return None, err
+    resp = build_response(oid, tok, ml["jwt"])
+    nick = get_nickname_ind(ml["jwt"], ml["client_url"], ml.get("enc_payload", b""))
+    if nick: resp["account_name"] = nick
     return resp, None
 
-# ---------- Routes ----------
+# =====================================================================
+#  DISPATCHER (region ট্যাগ অনুযায়ী আলাদা ফাংশন)
+# =====================================================================
+def full_login(uid, password, region="BD"):
+    reg = (region or "BD").strip().upper()
+    if reg in ("IND", "IN"):
+        return full_login_ind(uid, password)
+    return full_login_bd(uid, password)
+
+# =====================================================================
+#  ROUTES
+# =====================================================================
 @app.route('/token', methods=['GET'])
 @app.route('/login', methods=['GET'])
 def route_login():
@@ -591,8 +479,7 @@ def route_login():
     if not uid or not password:
         return _jsonify({"status": "failed", "message": "Missing uid or password"}, 400)
     result, err = full_login(uid, password, region)
-    if err:
-        return _jsonify({"status": "failed", "message": err}, 400)
+    if err: return _jsonify({"status": "failed", "message": err}, 400)
     return _jsonify(result)
 
 @app.route('/access-jwt', methods=['GET'])
@@ -600,29 +487,30 @@ def route_access_jwt():
     access_token = request.args.get('access_token')
     open_id = request.args.get('open_id')
     region = request.args.get('region', 'BD')
-    if not access_token:
-        return _jsonify({"status": "failed", "message": "Missing access_token"}, 400)
-    if not open_id:
-        return _jsonify({"status": "failed", "message": "Missing open_id"}, 400)
-    ml, err = major_login(open_id, access_token, region)
-    if err:
-        return _jsonify({"status": "failed", "message": err}, 400)
-
-    resp = _build_response(open_id, access_token, ml["jwt"])
-    nick = get_nickname(ml["jwt"], ml["client_url"], ml.get("enc_payload", b""), region)
-    if nick:
-        resp["account_name"] = nick
-
+    if not access_token: return _jsonify({"status": "failed", "message": "Missing access_token"}, 400)
+    if not open_id: return _jsonify({"status": "failed", "message": "Missing open_id"}, 400)
+    reg = (region or "BD").strip().upper()
+    if reg in ("IND", "IN"):
+        ml, err = major_login_ind(open_id, access_token)
+        if err: return _jsonify({"status": "failed", "message": err}, 400)
+        resp = build_response(open_id, access_token, ml["jwt"])
+        nick = get_nickname_ind(ml["jwt"], ml["client_url"], ml.get("enc_payload", b""))
+    else:
+        ml, err = major_login_bd(open_id, access_token)
+        if err: return _jsonify({"status": "failed", "message": err}, 400)
+        resp = build_response(open_id, access_token, ml["jwt"])
+        nick = get_nickname_bd(ml["jwt"], ml["client_url"], ml.get("enc_payload", b""))
+    if nick: resp["account_name"] = nick
     return _jsonify(resp)
 
 @app.route('/version', methods=['GET'])
 def route_version():
-    return _jsonify({"ob_version": OB_VERSION, "regions": list(REGIONS.keys())})
+    return _jsonify({"ob_version": OB_VERSION, "regions": ["BD", "IND"]})
 
 @app.route('/', methods=['GET'])
 @app.route('/health', methods=['GET'])
 def route_health():
-    return _jsonify({"status": "ok", "ob_version": OB_VERSION, "regions": list(REGIONS.keys()), "jwt_decode": HAS_JWT})
+    return _jsonify({"status": "ok", "ob_version": OB_VERSION, "regions": ["BD", "IND"], "jwt_decode": HAS_JWT})
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=1080, debug=False)
