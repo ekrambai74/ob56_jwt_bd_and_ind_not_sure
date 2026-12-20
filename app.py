@@ -1,7 +1,7 @@
 import re
 import uuid
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 import gevent.monkey
 gevent.monkey.patch_all()
@@ -44,12 +44,12 @@ session.mount('http://', adapter)
 AES_KEY = b'4>!?DMF*4U+:T$.4'
 AES_IV  = b'tru1*eN!tIC.b}j~'
 
-# ---------- REGION CONFIG ----------
+# ---------- CONSTANTS ----------
 OB_VERSION = "OB56"
 UNITY_VERSION = "2018.4.12f1"
 UNITY_USER_AGENT = f"UnityPlayer/{UNITY_VERSION} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
 
-# BD blocks (unchanged)
+# BD blocks
 _OB56_102_BD = bytes.fromhex(
     "4a521717585a5f0848530e170e58110d173a5d0508545c730914076a1507525b436b5a0162"
 )
@@ -70,6 +70,7 @@ _OB56_108_BD = bytes.fromhex(
     "5671aefae8e902c041dea04bdbf71523a85bbbb3798e162133017d4751665cd1f6f3959dd5d48d7873541b8c0ade5731"
     "e94b8177f6b089"
 )
+FIELD_94_BD = "KqsHT3Yeqo3RLRl8efNiL3aL/1SHwlSrtK0DwNAqdkNBQz70TeVy+icaIwuR3UK4b65Uf3IG5xBFEv0uu+jQZI+rOYCmNCsXjJT4QcZaYgoaaUGG"
 
 # IND blocks (from new generator)
 _OB56_102_IND = bytes.fromhex(
@@ -96,9 +97,9 @@ _OB56_108_IND = bytes.fromhex(
     "a07d3f534583cb4b69dfe30d025ece5bf8afb4797628513800098aff10a4a382ae521c38"
     "84149ae45e1d0b977a7b2676ce31eb627033a8a64fd9469e1b6ccadbd9"
 )
-
 FIELD_94_IND = "KqsHT5MBY79p5BkHU7gXnLO87Dnz2DCdyFER7oFJSwOmfsO3zITK/+eGJM47v9GpPcyWg/jWyaRFNaZEYntv66Fc2Z3HCaCUDjfSIjgpB1XCUrdC"
 
+# ---------- REGION CONFIG ----------
 REGIONS = {
     "BD": {
         "login_url": "https://loginbp.ppmainecoonghj.com",
@@ -115,23 +116,25 @@ REGIONS = {
         "sign": "1.d730388340c30660",
         "field_102": _OB56_102_BD,
         "field_108": _OB56_108_BD,
-        "field_94": "KqsHT3Yeqo3RLRl8efNiL3aL/1SHwlSrtK0DwNAqdkNBQz70TeVy+icaIwuR3UK4b65Uf3IG5xBFEv0uu+jQZI+rOYCmNCsXjJT4QcZaYgoaaUGG",
+        "field_94": FIELD_94_BD,
         "device": "samsung SM-E135F",
         "android_full": "Android OS 14 / API-34 (UP1A.231005.007/E135FXXSEEZE2)",
         "cpu": "ARMv7 VFPv3 NEON | 2002 | 8",
         "ram": 3702,
         "gpu": "Mali-G52",
         "gpu_full": "OpenGL ES 3.2 v1.r38p1-01bet0-mbs2v41_0.6d20ec041e51b2f2d25dfc265586ebe8",
-        "screen_w": 1672,
-        "screen_h": 750,
-        "dpi": "338",
-        "field_60": 52037, "field_61": 5355, "field_62": 3723, "field_64": 5483,
-        "field_95": 111107, "field_104": 53792,
-        "field_96": '{"cur_rate":null,"support_etc2":false}',
-        "field_92": 9000,
+        "screen_w": 1672, "screen_h": 750, "dpi": "338",
+        "f60": 52037, "f61": 5355, "f62": 3723, "f64": 5483,
+        "f95": 111107, "f104": 53792,
+        "f96": '{"cur_rate":null,"support_etc2":false}',
+        "f92": 9000,
+        "lang": "en",
+        "platform": 2,
+        "net": "CarrierDataNetwork",
+        "net2": "Cellular",
     },
     "IND": {
-        "login_url": "https://loginbp.freefireind.in",
+        "login_url": "https://loginbp.ppmainecoonghj.com",
         "client_version": "1.135.3",
         "client_version_code": "2019121492",
         "region_code": "IND",
@@ -152,13 +155,15 @@ REGIONS = {
         "ram": 5460,
         "gpu": "Mali-G610",
         "gpu_full": "OpenGL ES 3.2 v1.g18p0-01eac0.b33b817028390e264da1d545106aea44",
-        "screen_w": 1280,
-        "screen_h": 720,
-        "dpi": "360",
-        "field_60": 28294, "field_61": 25314, "field_62": 2268, "field_64": 25442,
-        "field_95": 2000000, "field_104": 33603,
-        "field_96": '{"cur_rate":[30,45,60],"support_etc2":false}',
-        "field_92": 3394,
+        "screen_w": 1280, "screen_h": 720, "dpi": "360",
+        "f60": 28294, "f61": 25314, "f62": 2268, "f64": 25442,
+        "f95": 2000000, "f104": 33603,
+        "f96": '{"cur_rate":[30,45,60],"support_etc2":false}',
+        "f92": 3394,
+        "lang": "hi",
+        "platform": 1,
+        "net": "WIFI",
+        "net2": "WIFI",
     },
 }
 
@@ -235,146 +240,106 @@ def decode_protobuf(data, depth=0):
     return fields
 
 def build_major_login_payload(open_id, access_token, region="BD"):
-    reg = region.upper()
+    reg = (region or "BD").upper()
     cfg = REGIONS.get(reg, REGIONS["BD"])
     is_ind = reg in ("IND", "IN")
 
-    if is_ind:
-        fields = {
-            3: datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-            4: "free fire",
-            5: 1,
-            7: cfg["client_version"],
-            8: cfg["android_full"],
-            9: "Handheld",
-            10: cfg["carrier"],
-            11: "WIFI",
-            12: cfg["screen_w"],
-            13: cfg["screen_h"],
-            14: cfg["dpi"],
-            15: cfg["cpu"],
-            16: cfg["ram"],
-            17: cfg["gpu"],
-            18: cfg["gpu_full"],
-            19: f"Google|{uuid.uuid4()}",
-            20: cfg["ip"],
-            21: "hi",
-            22: str(open_id),
-            23: "4",
-            24: "Handheld",
-            25: cfg["device"],
-            26: cfg["region_code"],
-            29: str(access_token),
-            30: 1,
-            41: cfg["carrier"],
-            42: "WIFI",
-            57: "7428b253defc164018c604a1ebbfebdf",
-            60: cfg["field_60"],
-            61: cfg["field_61"],
-            62: cfg["field_62"],
-            64: cfg["field_64"],
-            65: cfg["field_60"],
-            66: cfg["field_64"],
-            67: cfg["field_60"],
-            70: 4,
-            73: 1,
-            74: cfg["lib_path"],
-            76: 3,
-            77: cfg["apk_path"],
-            78: 3,
-            79: 2,
-            81: "64",
-            83: cfg["client_version_code"],
-            85: 3,
-            86: "OpenGLES2",
-            87: 8191,
-            88: 4,
-            90: cfg["city"],
-            91: cfg["state"],
-            92: cfg["field_92"],
-            93: "android",
-            94: cfg["field_94"],
-            95: cfg["field_95"],
-            96: cfg["field_96"],
-            97: 1,
-            98: 1,
-            99: "4",
-            100: "4",
-            102: b"",
-            103: 1,
-            104: cfg["field_104"],
-            105: 1,
-            106: cfg["hot_update"],
-            107: cfg["sign"],
-            108: cfg["field_108"],
-        }
-    else:
-        fields = {
-            3: str(datetime.now())[:-7],
-            4: "free fire",
-            5: 2,
-            7: cfg["client_version"],
-            8: cfg["android_full"],
-            9: "Handheld",
-            10: cfg["carrier"],
-            11: "CarrierDataNetwork",
-            12: cfg["screen_w"],
-            13: cfg["screen_h"],
-            14: cfg["dpi"],
-            15: cfg["cpu"],
-            16: cfg["ram"],
-            17: cfg["gpu"],
-            18: cfg["gpu_full"],
-            19: f"Google|{uuid.uuid4()}",
-            20: cfg["ip"],
-            21: "en",
-            22: str(open_id),
-            23: "4",
-            24: "Handheld",
-            25: cfg["device"],
-            26: cfg["region_code"],
-            29: str(access_token),
-            30: 1,
-            41: cfg["carrier"],
-            42: "Cellular",
-            57: "7428b253defc164018c604a1ebbfebdf",
-            60: cfg["field_60"],
-            61: cfg["field_61"],
-            62: cfg["field_62"],
-            63: 3,
-            64: cfg["field_64"],
-            65: cfg["field_60"],
-            66: cfg["field_64"],
-            67: cfg["field_60"],
-            73: 1,
-            74: cfg["lib_path"],
-            76: 1,
-            77: cfg["apk_path"],
-            78: 3,
-            79: 2,
-            81: "64",
-            83: cfg["client_version_code"],
-            86: "OpenGLES2",
-            87: 8191,
-            88: 4,
-            90: cfg["city"],
-            91: cfg["state"],
-            92: cfg["field_92"],
-            93: "android",
-            94: cfg["field_94"],
-            95: cfg["field_95"],
-            96: cfg["field_96"],
-            97: 1,
-            98: 1,
-            99: "4",
-            100: "4",
-            102: cfg["field_102"],
-            103: 1,
-            104: cfg["field_104"],
-            106: cfg["hot_update"],
-            107: cfg["sign"],
-            108: cfg["field_108"],
-        }
+    fields = {
+        3: datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        4: "free fire",
+        5: cfg["platform"],
+        7: cfg["client_version"],
+        8: cfg["android_full"],
+        9: "Handheld",
+        10: cfg["carrier"],
+        11: cfg["net"],
+        12: cfg["screen_w"],
+        13: cfg["screen_h"],
+        14: cfg["dpi"],
+        15: cfg["cpu"],
+        16: cfg["ram"],
+        17: cfg["gpu"],
+        18: cfg["gpu_full"],
+        19: f"Google|{uuid.uuid4()}",
+        20: cfg["ip"],
+        21: cfg["lang"],
+        22: str(open_id),
+        23: "4",
+        24: "Handheld",
+        25: cfg["device"],
+        26: cfg["region_code"],
+        29: str(access_token),
+        30: 1,
+        41: cfg["carrier"],
+        42: cfg["net2"],
+        57: "7428b253defc164018c604a1ebbfebdf",
+        60: cfg["f60"], 61: cfg["f61"], 62: cfg["f62"],
+        64: cfg["f64"], 65: cfg["f60"], 66: cfg["f64"], 67: cfg["f60"],
+        70: cfg["platform"],
+        73: 1,
+        74: cfg["lib_path"],
+        76: 3 if is_ind else 1,
+        77: cfg["apk_path"],
+        78: 3, 79: 2, 81: "64",
+        83: cfg["client_version_code"],
+        85: 3, 86: "OpenGLES2", 87: 8191, 88: 4,
+        90: cfg["city"], 91: cfg["state"],
+        92: cfg["f92"], 93: "android",
+        94: cfg["field_94"],
+        95: cfg["f95"],
+        96: cfg["f96"],
+        97: 1, 98: 1,
+        99: str(cfg["platform"]),
+        100: str(cfg["platform"]),
+        102: b"" if is_ind else cfg["field_102"],
+        103: 1,
+        104: cfg["f104"],
+        105: 1,
+        106: cfg["hot_update"],
+        107: cfg["sign"],
+        108: cfg["field_108"],
+    }
+    return build_payload_from_dict(fields)
+
+def build_get_login_data_payload(open_id, access_token, region="BD"):
+    """GetLoginData variant — field 99="0", 103=1"""
+    reg = (region or "BD").upper()
+    cfg = REGIONS.get(reg, REGIONS["BD"])
+    is_ind = reg in ("IND", "IN")
+    fields = {
+        3: datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        4: "free fire",
+        5: cfg["platform"],
+        7: cfg["client_version"],
+        8: cfg["android_full"],
+        9: "Handheld",
+        10: cfg["carrier"],
+        11: cfg["net"],
+        12: cfg["screen_w"], 13: cfg["screen_h"], 14: cfg["dpi"],
+        15: cfg["cpu"], 16: cfg["ram"], 17: cfg["gpu"], 18: cfg["gpu_full"],
+        19: f"Google|{uuid.uuid4()}",
+        20: cfg["ip"], 21: cfg["lang"],
+        22: str(open_id), 23: "4", 24: "Handheld",
+        25: cfg["device"], 26: cfg["region_code"],
+        29: str(access_token), 30: 1,
+        41: cfg["carrier"], 42: cfg["net2"],
+        57: "7428b253defc164018c604a1ebbfebdf",
+        60: cfg["f60"], 61: cfg["f61"], 62: cfg["f62"],
+        64: cfg["f64"], 65: cfg["f60"], 66: cfg["f64"], 67: cfg["f60"],
+        70: cfg["platform"], 73: 1, 74: cfg["lib_path"],
+        76: 3 if is_ind else 1, 77: cfg["apk_path"],
+        78: 3, 79: 2, 81: "64", 83: cfg["client_version_code"],
+        85: 3, 86: "OpenGLES2", 87: 8191, 88: 4,
+        90: cfg["city"], 91: cfg["state"],
+        92: cfg["f92"], 93: "android",
+        94: cfg["field_94"], 95: cfg["f95"], 96: cfg["f96"],
+        97: 1, 98: 1,
+        99: "0",
+        100: str(cfg["platform"]),
+        102: b"" if is_ind else cfg["field_102"],
+        103: 1, 104: cfg["f104"], 105: 1,
+        106: cfg["hot_update"], 107: cfg["sign"], 108: cfg["field_108"],
+    }
     return build_payload_from_dict(fields)
 
 def encrypt_message(plaintext: bytes) -> bytes:
@@ -385,14 +350,12 @@ def strip_major_login_prefix(body: bytes) -> bytes:
     if len(body) <= 64:
         return body
     try:
-        d0 = decode_protobuf(body)
-        if 8 in d0:
+        if 8 in decode_protobuf(body):
             return body
     except Exception:
         pass
     try:
-        d64 = decode_protobuf(body[64:])
-        if 8 in d64:
+        if 8 in decode_protobuf(body[64:]):
             return body[64:]
     except Exception:
         pass
@@ -405,8 +368,7 @@ def _clean_nickname(raw: bytes) -> str:
         s = raw.decode("utf-8")
     except UnicodeDecodeError:
         s = raw.decode("latin1", errors="ignore")
-    s = "".join(ch for ch in s if ch.isprintable() and ord(ch) >= 32).strip()
-    return s
+    return "".join(ch for ch in s if ch.isprintable() and ord(ch) >= 32).strip()
 
 # ---------- OAuth ----------
 OAUTH_HEADERS = {
@@ -488,9 +450,10 @@ def major_login(open_id: str, access_token: str, region: str = "BD"):
                 if client_url and not client_url.startswith(('http://', 'https://')):
                     client_url = 'https://' + client_url
 
-                # IND server_url fix
-                if reg == "IND" and client_url:
-                    if "client.ind.freefiremobile.com" in client_url or "ppmainecoonghj.com" in client_url:
+                # IND server_url fix (নতুন ফাইল অনুযায়ী)
+                if reg in ("IND", "IN") and client_url:
+                    if ("client.ind.freefiremobile.com" in client_url
+                            or "ppmainecoonghj.com" in client_url):
                         client_url = "https://clientbp.freefireind.in"
 
                 if token and client_url:
@@ -524,33 +487,9 @@ def get_nickname(jwt_token: str, client_url: str, enc_payload: bytes, region: st
     payloads_to_try = []
     if enc_payload:
         payloads_to_try.append(enc_payload)
-    # GetLoginData variant: field 99="0", 103=1
-    reg = (region or "BD").upper()
-    cfg = REGIONS.get(reg, REGIONS["BD"])
-    ld_fields = {
-        3: datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-        4: "free fire", 5: 1, 7: cfg["client_version"],
-        8: cfg["android_full"], 9: "Handheld", 10: cfg["carrier"],
-        11: "WIFI" if reg == "IND" else "CarrierDataNetwork",
-        12: cfg["screen_w"], 13: cfg["screen_h"], 14: cfg["dpi"],
-        15: cfg["cpu"], 16: cfg["ram"], 17: cfg["gpu"], 18: cfg["gpu_full"],
-        19: f"Google|{uuid.uuid4()}", 20: cfg["ip"], 21: "hi" if reg == "IND" else "en",
-        23: "4", 24: "Handheld", 25: cfg["device"], 26: cfg["region_code"],
-        30: 1, 41: cfg["carrier"], 42: "WIFI" if reg == "IND" else "Cellular",
-        57: "7428b253defc164018c604a1ebbfebdf",
-        60: cfg["field_60"], 61: cfg["field_61"], 62: cfg["field_62"],
-        64: cfg["field_64"], 65: cfg["field_60"], 66: cfg["field_64"], 67: cfg["field_60"],
-        70: 4, 73: 1, 74: cfg["lib_path"], 76: 3 if reg == "IND" else 1,
-        77: cfg["apk_path"], 78: 3, 79: 2, 81: "64",
-        83: cfg["client_version_code"], 85: 3, 86: "OpenGLES2",
-        87: 8191, 88: 4, 90: cfg["city"], 91: cfg["state"],
-        92: cfg["field_92"], 93: "android", 94: cfg["field_94"],
-        95: cfg["field_95"], 96: cfg["field_96"], 97: 1, 98: 1,
-        99: "0", 100: "4", 102: b"" if reg == "IND" else cfg["field_102"],
-        103: 1, 104: cfg["field_104"], 105: 1,
-        106: cfg["hot_update"], 107: cfg["sign"], 108: cfg["field_108"],
-    }
-    payloads_to_try.append(encrypt_message(build_payload_from_dict(ld_fields)))
+    # GetLoginData variant (99="0")
+    ld_fields = build_get_login_data_payload("", "", region)
+    payloads_to_try.append(encrypt_message(ld_fields))
 
     for p in payloads_to_try:
         try:
@@ -670,7 +609,6 @@ def route_access_jwt():
         return _jsonify({"status": "failed", "message": err}, 400)
 
     resp = _build_response(open_id, access_token, ml["jwt"])
-
     nick = get_nickname(ml["jwt"], ml["client_url"], ml.get("enc_payload", b""), region)
     if nick:
         resp["account_name"] = nick
